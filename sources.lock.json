@@ -1,0 +1,49 @@
+{
+  "inputs": {
+    "target": {
+      "url": "https://github.com/Kuugo2002/xiaomi_kernel_nabu.git",
+      "branch": "HyperOS1",
+      "commit": "d785d7c112113aa24ca3cbff231db025e7f361ac",
+      "clone_depth": 100
+    },
+    "crosspair_kernel": {
+      "url": "https://github.com/RenzVillegas24/kernel_xiaomi_raphael.git",
+      "branch": "CrossPair/main",
+      "commit": "d995071fe69a123aa81f3888892d76dd5162cb97",
+      "clone_depth": 100
+    },
+    "crosspair_project": {
+      "url": "https://github.com/RenzVillegas24/CrossPair.git",
+      "branch": "main",
+      "commit": "bc17c87dfebd9d99196270cf73a667490854fbaa",
+      "clone_depth": 100
+    }
+  },
+  "injection_source_commit": "2ef87999dd6818b1fbc5fc2d2c3c7bb4c4ee68d8",
+  "owly_submodule_commit": "ba22fd3d174a9ad0c9dee53cb0577370cfedd172",
+  "target_linux": "4.14.336",
+  "target_qcacld": "5.2.022.3Y",
+  "source_qcacld": "5.2.022.12B",
+  "stock_system_target": "V816.0.6.0.TKXMIXM Android13",
+  "build_toolchain": {
+    "host": "aarch64 Ubuntu 24.04",
+    "clang": "18.1.3",
+    "lld": "18.1.3",
+    "gnu_binutils": "2.42",
+    "make": "4.3",
+    "python2": "2.7.18"
+  },
+  "boot_tools": {
+    "magiskboot": {
+      "url": "https://raw.githubusercontent.com/rodriguezst/Flashable_UEFI_Installer/d91f5b8c79f936f6effff5556be3692eb1fa530f/magiskboot",
+      "architecture": "aarch64",
+      "sha256": "5c7580473ef33ee193cb6dfef0ae3a33d7e52c28ecb95c8a6cfd9f361df550a0"
+    },
+    "avbtool": {
+      "commit": "761178607206f4cb2af79ed9eec52d8cbd814adb",
+      "url": "https://android.googlesource.com/platform/external/avb/+/761178607206f4cb2af79ed9eec52d8cbd814adb/avbtool.py?format=TEXT",
+      "encoding": "base64",
+      "sha256": "e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b"
+    }
+  }
+}

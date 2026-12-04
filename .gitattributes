@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Preserve patch context, including upstream whitespace.
+*.patch -whitespace
