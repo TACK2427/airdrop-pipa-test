@@ -1,6 +1,9 @@
 # pipa (Xiaomi Pad 6) port plan
 
-Status: **planning only — nothing built, nothing tested on a device.**
+Status: **planning + source recon — nothing built, nothing tested on a device.**
+Recon results (2026-12-05) are in [docs/PIPA-RECON.md](PIPA-RECON.md):
+pipa sources located, and the nabu patch dry-runs 8/9 files clean against
+pipa's qcacld 5.2.022.9 — only `wlan_hdd_main.c` needs two small adaptations.
 This repository starts as an unmodified copy of the nabu (Xiaomi Pad 5)
 CrossPair port. All upstream files, including `sources.lock.json`, are
 kept exactly as-is; pipa work is added in separate commits/files so the
