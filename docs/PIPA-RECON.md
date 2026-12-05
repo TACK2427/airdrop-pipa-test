@@ -99,3 +99,89 @@ is kept unchanged for provenance.
   `~/workspace/pipa-apply-test/` (pristine `0020d8a`, applied `e95b94a`).
 - Still open: compile test (step 2 above). No runtime/device step is
   implied by this patch.
+
+## Compile attempt — done 2026-12-05 (desk work, no device touched)
+
+**Verdict: COMPILED.** The pipa-adapted patch builds into a complete
+`wlan.ko` for arm64 against the public pipa kernel. This proves source/API
+compatibility of the adapted patch with the public pipa sources. It does
+not prove the module loads or runs on the shipped device (see caveats).
+
+### Environment assembled for the build
+
+- Compiler: AOSP clang **r450784d (14.0.6)**, fetched as a sparse checkout
+  of `platform/prebuilts/clang/host/linux-x86` (branch `android13-release`)
+  from android.googlesource.com; `CROSS_COMPILE=aarch64-linux-gnu-`
+  (Ubuntu gcc/binutils 13.3) for binutils.
+- Host tools: bc, bison, flex, and a locally built **Python 2.7.18**
+  (the 4.19 Android kernel scripts shell out to `python`; the sha256 of
+  the python.org tarball was verified before building it).
+- Kernel: `~/workspace/pipa-kernel` configured with
+  `pipa_user_defconfig`, out-of-tree output dir; `modules_prepare`
+  succeeded with clang.
+- Driver layout: patched `qcacld-3.0` (from the applied test tree,
+  commit `e95b94a`) with pristine `qca-wifi-host-cmn` and `fw-api` as
+  siblings under `drivers/staging/`, built as an external module with
+  qcacld's own Makefile variables (`MODNAME=wlan`,
+  `CONFIG_QCA_CLD_WLAN=m`, `CONFIG_QCA_CLD_WLAN_PROFILE=qca6390`).
+
+### Result
+
+- `wlan.ko`: ELF 64-bit LSB relocatable, ARM aarch64, 292,702,928 bytes
+  (unstripped, with debug_info), sha256 prefix `82278b312522df0f`,
+  `vermagic=4.19.157-perf-g77dc8e2290f3 SMP preempt mod_unload
+  modversions aarch64` — matching the pipa-t-oss kernel commit.
+- 519 object files built across qcacld-3.0 + qca-wifi-host-cmn.
+- The patched code is verifiably inside the module: the new files
+  `wlan_hdd_frame_inject.o` and `wma_frame_inject.o` compiled, and the
+  CrossPair injection symbols are present in `wlan.ko`:
+  `hdd_inject_open`, `hdd_inject_stop`, `hdd_inject_get_adapter`,
+  `wma_inject_frame_via_vdev`, `wma_inject_set_rate`,
+  `wlan_inject_drv_ops`. The adapted `wlan_hdd_main.o` (both fixed hunks)
+  compiled and linked as part of the module.
+- Final build log shows no errors and no modpost `undefined!` warnings.
+  Build artefacts and full logs: `~/workspace/pipa-build-wlan/`
+  (`build-attempt.sh`, `logs/01`–`08`).
+
+### Deviations needed (config reconstruction, not source changes)
+
+No source file — patched or pristine — was modified to make this build
+pass. Three build-configuration gaps had to be closed, all attributable
+to Xiaomi's non-public vendor build integration rather than to the
+patch:
+
+1. First attempt compiled with the wrong compiler (kbuild ignores the
+   `CC` environment variable; it must be a make argument). GCC 13 then
+   failed on pristine code (`-Werror=enum-int-mismatch` in
+   `wlan_hdd_cfg80211.c`). With `CC=clang` passed correctly this class
+   disappeared.
+2. Pristine vendor code trips `-Werror=unused-but-set-variable` /
+   `unused-variable` / `unused-function` under clang 14 in several
+   files (e.g. `wlan_hdd_assoc.c`, `wlan_hdd_cfg80211.c`,
+   `ol_htt_tx_api.h`). These three warnings were demoted with
+   `KCFLAGS=-Wno-error=...`; real errors (type/API mismatches) were
+   left as errors and none occurred in patched code.
+3. Two config switches the vendor build supplies externally had to be
+   provided: kernel `CONFIG_DEBUG_FS=y` (the public
+   `pipa_user_defconfig` leaves it off; qcacld's qca6390 profile only
+   enables `WLAN_DEBUGFS` — and with it the declaration of
+   `hdd_debugfs_process_mib_stats()` — when the kernel has DEBUG_FS),
+   and make variable `CONFIG_IPA=y` (the profile enables
+   `IPA_OFFLOAD` from it; without it, pristine
+   `qca-wifi-host-cmn/dp/wifi3.0/dp_main.c` references
+   `IPA_TCL_DATA_RING_IDX` unconditionally while its definition is
+   `IPA_OFFLOAD`-gated).
+
+### What this does and does not establish
+
+- Established: the adapted patch is **API-compatible** with pipa's
+  public qcacld 5.2.022.9 / kernel 4.19.157 — the whole driver,
+  including every patched file and both new frame-inject files,
+  compiles and links into `wlan.ko`.
+- Not established: loadability on the real device. The shipped
+  HyperOS 2 (Android 14) kernel is a different, non-public build;
+  vermagic/OGKI ABI matching against it is exactly where the nezha
+  port failed, and nothing here tests that. Runtime behaviour of the
+  monitor + injection-STA path over CNSS2/PCIe firmware also remains
+  untested. Both still require the device owner's separate decision
+  about bootloader unlock / root.
