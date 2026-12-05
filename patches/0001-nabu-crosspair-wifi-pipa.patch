@@ -1,0 +1,690 @@
+pipa adaptation of 0001-nabu-crosspair-wifi.patch (nabu CrossPair Wi-Fi port)
+Target: MiCode/Xiaomi_Kernel_OpenSource pipa-t-oss 77dc8e2 / vendor_qcom_opensource_wlan pipa-t-oss dec1315, qcacld 5.2.022.9
+Adaptations vs 0001: (1) hdd_init_station_mode wext hunk context refreshed for pipa's 3-arg sme_set_vdev_ies_per_band(); (2) hdd_start_all_adapters SSR hunk adapted to pipa's ref-counted hdd_for_each_adapter_dev_held_safe iterator, with hdd_adapter_dev_put_debug() before continue.
+Original 0001 kept unchanged for provenance. See docs/PIPA-RECON.md.
+
+diff --git a/drivers/staging/qcacld-3.0/Kbuild b/drivers/staging/qcacld-3.0/Kbuild
+index 394e176..9c0a703 100644
+--- a/drivers/staging/qcacld-3.0/Kbuild
++++ b/drivers/staging/qcacld-3.0/Kbuild
+@@ -74,6 +74,7 @@ HDD_OBJS := 	$(HDD_SRC_DIR)/wlan_hdd_assoc.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_cfg80211.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_data_stall_detection.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_driver_ops.o \
++		$(HDD_SRC_DIR)/wlan_hdd_frame_inject.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_ftm.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_hostapd.o \
+ 		$(HDD_SRC_DIR)/wlan_hdd_ioctl.o \
+@@ -1959,6 +1960,7 @@ WMA_OBJS :=	$(WMA_SRC_DIR)/wma_main.o \
+ 		$(WMA_SRC_DIR)/wma_data.o \
+ 		$(WMA_SRC_DIR)/wma_utils.o \
+ 		$(WMA_SRC_DIR)/wma_features.o \
++		$(WMA_SRC_DIR)/wma_frame_inject.o \
+ 		$(WMA_SRC_DIR)/wlan_qct_wma_legacy.o\
+ 		$(WMA_NDP_OBJS)
+ 
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_frame_inject.h b/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_frame_inject.h
+new file mode 100644
+index 0000000..81c3d9b
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_frame_inject.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _WLAN_HDD_FRAME_INJECT_H
++#define _WLAN_HDD_FRAME_INJECT_H
++
++#include <linux/types.h>
++
++struct sk_buff;
++
++/* Strip radiotap, returning the requested legacy rate in 500 kbps units. */
++int hdd_mon_strip_radiotap(struct sk_buff *skb, u8 *rate, bool *no_ack);
++
++#endif
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h b/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h
+index dcdf0af..55a5673 100644
+--- a/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h
++++ b/drivers/staging/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h
+@@ -1187,6 +1187,9 @@ struct hdd_adapter {
+ 	struct net_device *dev;
+ 
+ 	enum QDF_OPMODE device_mode;
++	/* Unassociated STA used only to tag monitor-mode WMI transmissions. */
++	bool is_monitor_injection;
++	bool monitor_injection_ready;
+ 
+ 	/** IPv4 notifier callback for handling ARP offload on change in IP */
+ 	struct work_struct ipv4_notifier_work;
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
+index a6ee510..a4fd6aa 100644
+--- a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
++++ b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
+@@ -17096,6 +17096,10 @@ static int __wlan_hdd_cfg80211_change_iface(struct wiphy *wiphy,
+ 
+ 	hdd_enter();
+ 
++	/* Userspace must not change the injection STA's interface role. */
++	if (adapter->is_monitor_injection)
++		return -EOPNOTSUPP;
++
+ 	if (hdd_get_conparam() == QDF_GLOBAL_FTM_MODE) {
+ 		hdd_err("Command not allowed in FTM mode");
+ 		return -EINVAL;
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_frame_inject.c b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_frame_inject.c
+new file mode 100644
+index 0000000..6d321b5
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_frame_inject.c
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Keep the kernel radiotap definitions separate from the vendor PHY macros. */
++#include <linux/skbuff.h>
++#include <net/cfg80211.h>
++#include <net/ieee80211_radiotap.h>
++#include <asm/unaligned.h>
++#include "wlan_hdd_frame_inject.h"
++
++int hdd_mon_strip_radiotap(struct sk_buff *skb, u8 *rate, bool *no_ack)
++{
++	struct ieee80211_radiotap_iterator iter;
++	struct ieee80211_radiotap_header *rtap;
++	u16 len, tx_flags;
++	u8 flags = 0;
++	int ret;
++
++	*rate = 0;
++	*no_ack = false;
++	if (!pskb_may_pull(skb, sizeof(*rtap)))
++		return -EINVAL;
++
++	rtap = (void *)skb->data;
++	len = get_unaligned_le16(&rtap->it_len);
++	if (len < sizeof(*rtap) || len >= skb->len ||
++	    !pskb_may_pull(skb, len))
++		return -EINVAL;
++
++	rtap = (void *)skb->data;
++	/*
++	 * Only the standard fields through DATA_RETRIES are understood here.
++	 * Reject namespaces/extensions and newer PHY formats. In particular,
++	 * field 18 has no size entry in this kernel's radiotap iterator.
++	 */
++	if (get_unaligned_le32(&rtap->it_present) & ~0x0003ffffU)
++		return -EOPNOTSUPP;
++	ret = ieee80211_radiotap_iterator_init(&iter, rtap, len, NULL);
++	if (ret)
++		return ret;
++
++	while (!(ret = ieee80211_radiotap_iterator_next(&iter))) {
++		if (!iter.is_radiotap_ns)
++			continue;
++		switch (iter.this_arg_index) {
++		case IEEE80211_RADIOTAP_FLAGS:
++			flags = *iter.this_arg;
++			break;
++		case IEEE80211_RADIOTAP_RATE:
++			*rate = *iter.this_arg;
++			break;
++		case IEEE80211_RADIOTAP_TX_FLAGS:
++			tx_flags = get_unaligned_le16(iter.this_arg);
++			if (tx_flags & ~IEEE80211_RADIOTAP_F_TX_NOACK)
++				return -EOPNOTSUPP;
++			*no_ack = !!(tx_flags & IEEE80211_RADIOTAP_F_TX_NOACK);
++			break;
++		}
++	}
++	if (ret != -ENOENT)
++		return ret;
++
++	/* Padding/encryption cannot be requested through this raw WMI path. */
++	if (flags & (IEEE80211_RADIOTAP_F_WEP | IEEE80211_RADIOTAP_F_FRAG |
++		     IEEE80211_RADIOTAP_F_DATAPAD |
++		     IEEE80211_RADIOTAP_F_BADFCS))
++		return -EOPNOTSUPP;
++	if (flags & IEEE80211_RADIOTAP_F_FCS) {
++		if (skb->len - len <= 4 || pskb_trim(skb, skb->len - 4))
++			return -EINVAL;
++	}
++	skb_pull(skb, len);
++	/* Packet sockets may supply non-linear skbs; WMA needs a flat frame. */
++	return skb_linearize(skb);
++}
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+index d078f9a..bf794bd 100644
+--- a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -29,6 +29,8 @@
+ #include <wlan_hdd_includes.h>
+ #include <cds_api.h>
+ #include <cds_sched.h>
++#include "wlan_hdd_frame_inject.h"
++#include "../../wma/inc/wma_frame_inject.h"
+ #include <linux/cpu.h>
+ #include <linux/etherdevice.h>
+ #include <linux/firmware.h>
+@@ -2598,6 +2600,11 @@ static void hdd_mon_mode_ether_setup(struct net_device *dev)
+ 	dev->type               = ARPHRD_IEEE80211_RADIOTAP;
+ 	dev->hard_header_len    = ETH_HLEN;
+ 	dev->mtu                = ETH_DATA_LEN;
++	/* Packet sockets account for radiotap as well as the raw frame. */
++	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
++		dev->mtu = 8192;
++		dev->max_mtu = 8192;
++	}
+ 	dev->addr_len           = ETH_ALEN;
+ 	dev->tx_queue_len       = 1000; /* Ethernet wants good queues */
+ 	dev->flags              = IFF_BROADCAST|IFF_MULTICAST;
+@@ -2620,6 +2627,10 @@ static void hdd_mon_turn_off_ps_and_wow(struct hdd_context *hdd_ctx)
+ 	ucfg_pmo_set_wow_enable(hdd_ctx->psoc, PMO_WOW_DISABLE_BOTH);
+ }
+ 
++static int hdd_inject_start(struct hdd_context *hdd_ctx);
++static void hdd_inject_stop(struct hdd_context *hdd_ctx);
++static void hdd_mon_start_tx(struct hdd_adapter *adapter);
++
+ /**
+  * __hdd__mon_open() - HDD Open function
+  * @dev: Pointer to net_device structure
+@@ -2668,6 +2679,18 @@ static int __hdd_mon_open(struct net_device *dev)
+ 	if (!ret)
+ 		ret = hdd_enable_monitor_mode(dev);
+ 
++	/* Adapter creation can sleep and requires RTNL: never do it in xmit. */
++	if (!ret && con_mode == QDF_GLOBAL_MONITOR_MODE) {
++		ret = hdd_inject_start(hdd_ctx);
++		if (ret) {
++			hdd_stop_adapter(hdd_ctx, adapter);
++			hdd_deinit_adapter(hdd_ctx, adapter, true);
++			clear_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
++			return ret;
++		}
++		hdd_mon_start_tx(adapter);
++	}
++
+ 	if (!ret) {
+ 		hdd_set_current_throughput_level(hdd_ctx,
+ 						 PLD_BUS_WIDTH_VERY_HIGH);
+@@ -4232,6 +4255,12 @@ static int __hdd_stop(struct net_device *dev)
+ 	 * Notice that hdd_stop_adapter is requested not to close the session
+ 	 * That is intentional to be able to scan if it is a STA/P2P interface
+ 	 */
++	/* An ordinary monitor down/up must also release/recreate its TX STA. */
++#ifdef FEATURE_MONITOR_MODE_SUPPORT
++	if (adapter->device_mode == QDF_MONITOR_MODE &&
++	    con_mode == QDF_GLOBAL_MONITOR_MODE)
++		hdd_inject_stop(hdd_ctx);
++#endif
+ 	hdd_stop_adapter(hdd_ctx, adapter);
+ 
+ 	/* DeInit the adapter. This ensures datapath cleanup as well */
+@@ -4911,11 +4940,185 @@ static const struct net_device_ops wlan_drv_ops = {
+ };
+ 
+ #ifdef FEATURE_MONITOR_MODE_SUPPORT
+-/* Monitor mode net_device_ops, doesnot Tx and most of operations. */
++/* Return a referenced netdev, so concurrent interface deletion is safe. */
++static struct hdd_adapter *hdd_inject_get_adapter(struct hdd_context *hdd_ctx)
++{
++	struct hdd_adapter *adapter;
++
++	qdf_spin_lock_bh(&hdd_ctx->hdd_adapter_lock);
++	for (hdd_get_front_adapter_no_lock(hdd_ctx, &adapter); adapter;
++	     hdd_get_next_adapter_no_lock(hdd_ctx, adapter, &adapter)) {
++		if (adapter->is_monitor_injection) {
++			dev_hold(adapter->dev);
++			break;
++		}
++	}
++	qdf_spin_unlock_bh(&hdd_ctx->hdd_adapter_lock);
++	return adapter;
++}
++
++static int hdd_inject_open(struct net_device *dev)
++{
++	/* Keep this STA unassociated and unavailable for Android IP traffic. */
++	return -EOPNOTSUPP;
++}
++
++static const struct net_device_ops wlan_inject_drv_ops = {
++	.ndo_open = hdd_inject_open,
++	.ndo_uninit = hdd_uninit,
++	.ndo_get_stats = hdd_get_stats,
++};
++
++static void hdd_mon_start_tx(struct hdd_adapter *adapter)
++{
++	wlan_hdd_netif_queue_control(adapter,
++				     WLAN_START_ALL_NETIF_QUEUE_N_CARRIER,
++				     WLAN_CONTROL_PATH);
++}
++
++static int hdd_inject_restart(struct hdd_context *hdd_ctx,
++			      struct hdd_adapter *adapter, bool rtnl_held)
++{
++	int ret;
++
++	WRITE_ONCE(adapter->monitor_injection_ready, false);
++	ret = hdd_start_adapter(adapter);
++	if (!ret) {
++		WRITE_ONCE(adapter->monitor_injection_ready, true);
++		return 0;
++	}
++
++	if (test_bit(SME_SESSION_OPENED, &adapter->event_flags))
++		hdd_stop_adapter(hdd_ctx, adapter);
++	hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
++	return ret;
++}
++
++static void hdd_inject_stop(struct hdd_context *hdd_ctx)
++{
++	struct hdd_adapter *adapter = hdd_inject_get_adapter(hdd_ctx);
++	struct osif_vdev_sync *vdev_sync;
++
++	if (!adapter)
++		return;
++
++	vdev_sync = osif_vdev_sync_unregister(adapter->dev);
++	if (vdev_sync)
++		osif_vdev_sync_wait_for_ops(vdev_sync);
++	/* unregister_netdevice() must not wait for our own dev_hold(). */
++	dev_put(adapter->dev);
++	wlan_hdd_release_intf_addr(hdd_ctx, adapter->mac_addr.bytes);
++	if (test_bit(SME_SESSION_OPENED, &adapter->event_flags))
++		hdd_stop_adapter(hdd_ctx, adapter);
++	hdd_deinit_adapter(hdd_ctx, adapter, true);
++	hdd_close_adapter(hdd_ctx, adapter, true);
++	if (vdev_sync)
++		osif_vdev_sync_destroy(vdev_sync);
++}
++
++static int hdd_inject_start(struct hdd_context *hdd_ctx)
++{
++	struct hdd_adapter *adapter;
++	struct osif_vdev_sync *vdev_sync;
++	u8 *mac_addr;
++	int ret;
++
++	QDF_BUG(rtnl_is_locked());
++	adapter = hdd_inject_get_adapter(hdd_ctx);
++	if (adapter) {
++		ret = READ_ONCE(adapter->monitor_injection_ready) ?
++			0 : hdd_inject_restart(hdd_ctx, adapter, true);
++		dev_put(adapter->dev);
++		if (ret)
++			hdd_inject_stop(hdd_ctx);
++		return ret;
++	}
++
++	mac_addr = wlan_hdd_get_intf_addr(hdd_ctx, QDF_STA_MODE);
++	if (!mac_addr)
++		return -ENOSPC;
++	ret = osif_vdev_sync_create(hdd_ctx->parent_dev, &vdev_sync);
++	if (ret)
++		goto release_addr;
++	adapter = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "wlan_inj%d",
++				   mac_addr, NET_NAME_UNKNOWN, true);
++	if (!adapter) {
++		ret = -ENOMEM;
++		osif_vdev_sync_destroy(vdev_sync);
++		goto release_addr;
++	}
++	adapter->dev->netdev_ops = &wlan_inject_drv_ops;
++	adapter->is_monitor_injection = true;
++	osif_vdev_sync_register(adapter->dev, vdev_sync);
++	ret = hdd_inject_restart(hdd_ctx, adapter, true);
++	if (ret)
++		hdd_inject_stop(hdd_ctx);
++	return ret;
++
++release_addr:
++	wlan_hdd_release_intf_addr(hdd_ctx, mac_addr);
++	return ret;
++}
++
++static netdev_tx_t hdd_mon_hard_start_xmit(struct sk_buff *skb,
++					   struct net_device *dev)
++{
++	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
++	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
++	struct hdd_adapter *inject;
++	struct osif_vdev_sync *mon_sync, *inject_sync;
++	QDF_STATUS status;
++	u8 rate;
++	bool no_ack;
++	unsigned int frame_len;
++
++	if (osif_vdev_sync_op_start(dev, &mon_sync))
++		goto drop;
++	if (wlan_hdd_validate_context(hdd_ctx) ||
++	    con_mode != QDF_GLOBAL_MONITOR_MODE ||
++	    hdd_mon_strip_radiotap(skb, &rate, &no_ack))
++		goto stop_mon;
++
++	inject = hdd_inject_get_adapter(hdd_ctx);
++	if (!inject)
++		goto stop_mon;
++	if (osif_vdev_sync_op_start(inject->dev, &inject_sync))
++		goto put_inject;
++	if (!READ_ONCE(inject->monitor_injection_ready)) {
++		osif_vdev_sync_op_stop(inject_sync);
++		goto put_inject;
++	}
++	frame_len = skb->len;
++	status = wma_inject_frame_via_vdev(cds_get_context(QDF_MODULE_ID_WMA),
++					   inject->vdev_id, skb->data,
++					   frame_len, rate, no_ack);
++	osif_vdev_sync_op_stop(inject_sync);
++	dev_put(inject->dev);
++	if (QDF_IS_STATUS_SUCCESS(status)) {
++		adapter->stats.tx_packets++;
++		adapter->stats.tx_bytes += frame_len;
++		osif_vdev_sync_op_stop(mon_sync);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	goto stop_mon;
++
++put_inject:
++	dev_put(inject->dev);
++stop_mon:
++	osif_vdev_sync_op_stop(mon_sync);
++drop:
++	adapter->stats.tx_dropped++;
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++/* Monitor mode uses packet sockets with radiotap + raw 802.11 frames. */
+ static const struct net_device_ops wlan_mon_drv_ops = {
+ 	.ndo_open = hdd_mon_open,
+ 	.ndo_stop = hdd_stop,
+ 	.ndo_get_stats = hdd_get_stats,
++	.ndo_start_xmit = hdd_mon_hard_start_xmit,
+ };
+ 
+ #ifdef WLAN_FEATURE_TSF_PTP
+@@ -5453,7 +5656,8 @@ QDF_STATUS hdd_init_station_mode(struct hdd_adapter *adapter)
+ 				  adapter->device_mode);
+ 
+ 	hdd_roam_profile_init(adapter);
+-	hdd_register_wext(adapter->dev);
++	if (!adapter->is_monitor_injection)
++		hdd_register_wext(adapter->dev);
+ 
+ 	hdd_conn_set_connection_state(adapter, eConnectionState_NotConnected);
+ 	sme_roam_reset_configs(mac_handle, adapter->vdev_id);
+@@ -5527,7 +5731,9 @@ error_wmm_init:
+ 	clear_bit(INIT_TX_RX_SUCCESS, &adapter->event_flags);
+ 	hdd_deinit_tx_rx(adapter);
+ error_init_txrx:
+-	hdd_unregister_wext(adapter->dev);
++	/* Injection open holds RTNL; its private STA never registers WEXT. */
++	if (!adapter->is_monitor_injection)
++		hdd_unregister_wext(adapter->dev);
+ 	QDF_BUG(!hdd_vdev_destroy(adapter));
+ 
+ 	return status;
+@@ -6779,6 +6985,9 @@ QDF_STATUS hdd_stop_adapter(struct hdd_context *hdd_ctx,
+ 
+ 	hdd_enter();
+ 
++	if (adapter->is_monitor_injection)
++		WRITE_ONCE(adapter->monitor_injection_ready, false);
++
+ 	if (adapter->vdev_id != WLAN_UMAC_VDEV_ID_MAX)
+ 		wlan_hdd_cfg80211_deregister_frames(adapter);
+ 
+@@ -8049,6 +8258,18 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx)
+ 
+ 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+ 					   dbgid) {
++#ifdef FEATURE_MONITOR_MODE_SUPPORT
++		/* The injection STA stays administratively down after SSR. */
++		if (adapter->is_monitor_injection) {
++			if (hdd_get_conparam() == QDF_GLOBAL_MONITOR_MODE &&
++			    hdd_inject_restart(hdd_ctx, adapter, false))
++				hdd_err("Failed to restore monitor injection STA");
++			/* pipa uses the ref-counted iterator: release before
++			 * continue, or the debug ref leaks on every SSR. */
++			hdd_adapter_dev_put_debug(adapter, dbgid);
++			continue;
++		}
++#endif
+ 		if (!hdd_is_interface_up(adapter) &&
+ 		    adapter->device_mode != QDF_NDI_MODE) {
+ 			hdd_adapter_dev_put_debug(adapter, dbgid);
+@@ -8186,6 +8407,21 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx)
+ 			continue;
+ 		}
+ 
++		/* Enable monitor TX only after restoring its injection STA. */
++#ifdef FEATURE_MONITOR_MODE_SUPPORT
++		if (adapter->device_mode == QDF_MONITOR_MODE &&
++		    hdd_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
++			struct hdd_adapter *inject;
++
++			inject = hdd_inject_get_adapter(hdd_ctx);
++			if (inject) {
++				if (READ_ONCE(inject->monitor_injection_ready))
++					hdd_mon_start_tx(adapter);
++				dev_put(inject->dev);
++			}
++		}
++#endif
++
+ 		if (adapter->device_mode == QDF_P2P_GO_MODE)
+ 			hdd_stop_p2p_go(adapter);
+ 
+diff --git a/drivers/staging/qcacld-3.0/core/wma/inc/wma_frame_inject.h b/drivers/staging/qcacld-3.0/core/wma/inc/wma_frame_inject.h
+new file mode 100644
+index 0000000..4e4f492
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/wma/inc/wma_frame_inject.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __WMA_FRAME_INJECT_H
++#define __WMA_FRAME_INJECT_H
++
++#include "qdf_types.h"
++#include "qdf_status.h"
++
++/* CrossPair's raw-frame limit, excluding radiotap and the hardware FCS. */
++#define WMA_INJECT_MAX_FRAME_LEN 1532
++
++/**
++ * wma_inject_frame_via_vdev() - queue a raw frame on a real injection STA
++ * @wma_context: WMA handle
++ * @tx_vdev_id: initialized STA vdev, kept alive by the caller's vdev sync
++ * @frame: unchanged 802.11 management or data frame, without radiotap/FCS
++ * @frame_len: frame length
++ * @legacy_rate: rate in 500 kbps units; zero selects 54 Mbps
++ * @no_ack: request a single attempt (firmware has no no-ACK-policy field)
++ *
++ * The management TX framework owns successful submissions until completion
++ * or driver drain. Success means queued, not verified transmission over air.
++ *
++ * Return: QDF status
++ */
++QDF_STATUS wma_inject_frame_via_vdev(void *wma_context, u8 tx_vdev_id,
++				     const u8 *frame, u32 frame_len,
++				     u8 legacy_rate, bool no_ack);
++
++#endif /* __WMA_FRAME_INJECT_H */
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_frame_inject.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_frame_inject.c
+new file mode 100644
+index 0000000..19ab6fc
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_frame_inject.c
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * CrossPair monitor injection, adapted to nabu's management TX lifecycle.
++ * A real hidden STA supplies firmware state; injected addresses stay intact.
++ */
++#include "wma.h"
++#include "wma_frame_inject.h"
++#include "cds_api.h"
++#include "qdf_mem.h"
++#include "qdf_nbuf.h"
++#include "wlan_mgmt_txrx_utils_api.h"
++#include "wlan_objmgr_vdev_obj.h"
++#include "wlan_objmgr_peer_obj.h"
++
++static QDF_STATUS wma_inject_set_rate(struct tx_send_params *param,
++				      u8 rate, bool no_ack, bool data)
++{
++	static const u8 rates[] = {
++		2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108
++	};
++	unsigned int i;
++
++	if (!rate)
++		rate = 108;
++
++	for (i = 0; i < QDF_ARRAY_SIZE(rates); i++) {
++		if (rate == rates[i])
++			break;
++	}
++	if (i == QDF_ARRAY_SIZE(rates))
++		return QDF_STATUS_E_INVAL;
++
++	param->mcs_mask = 1 << i;
++	param->nss_mask = 1;
++	/* retry_limit counts transmissions, including the initial attempt. */
++	param->retry_limit = no_ack ? 1 : 4;
++	param->bw_mask = 1 << 2; /* 20 MHz legacy TX */
++	param->preamble_type = i < 4 ? 1 << 1 : 1 << 0;
++	param->frame_type = data;
++	return QDF_STATUS_SUCCESS;
++}
++
++QDF_STATUS wma_inject_frame_via_vdev(void *wma_context, u8 tx_vdev_id,
++				     const u8 *frame, u32 frame_len,
++				     u8 legacy_rate, bool no_ack)
++{
++	tp_wma_handle wma = wma_context;
++	struct wmi_mgmt_params param = {0};
++	struct wlan_objmgr_vdev *vdev;
++	struct wlan_objmgr_peer *peer;
++	qdf_nbuf_t nbuf;
++	QDF_STATUS status;
++	u32 hdr_len = sizeof(struct ieee80211_frame);
++	u8 type;
++	bool data;
++
++	if (!wma || !wma->psoc || !wma->wmi_handle || !wma->interfaces ||
++	    !frame || frame_len < hdr_len ||
++	    frame_len > WMA_INJECT_MAX_FRAME_LEN)
++		return QDF_STATUS_E_INVAL;
++
++	type = frame[0] & IEEE80211_FC0_TYPE_MASK;
++	data = type == IEEE80211_FC0_TYPE_DATA;
++	if ((frame[0] & 0x03) ||
++	    (type != IEEE80211_FC0_TYPE_MGT && !data))
++		return QDF_STATUS_E_INVAL;
++
++	if (data) {
++		if ((frame[1] & IEEE80211_FC1_DIR_MASK) ==
++		    IEEE80211_FC1_DIR_DSTODS)
++			hdr_len += QDF_MAC_ADDR_SIZE;
++		if (frame[0] & QDF_IEEE80211_FC0_SUBTYPE_QOS) {
++			hdr_len += sizeof(u16);
++			if (frame[1] & IEEE80211_FC1_ORDER)
++				hdr_len += sizeof(u32);
++		}
++	}
++	if (frame_len < hdr_len || tx_vdev_id >= wma->max_bssid ||
++	    !wma->interfaces[tx_vdev_id].vdev_active)
++		return QDF_STATUS_E_INVAL;
++
++	/* The HTT management fallback cannot provide raw-frame injection. */
++	if (!wmi_service_enabled(wma->wmi_handle, wmi_service_mgmt_tx_wmi))
++		return QDF_STATUS_E_NOSUPPORT;
++
++	status = wma_inject_set_rate(&param.tx_param, legacy_rate,
++				     no_ack, data);
++	if (QDF_IS_STATUS_ERROR(status))
++		return status;
++
++	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(wma->psoc, tx_vdev_id,
++						    WLAN_LEGACY_WMA_ID);
++	if (!vdev)
++		return QDF_STATUS_E_INVAL;
++
++	if (wlan_vdev_mlme_get_opmode(vdev) != QDF_STA_MODE) {
++		status = QDF_STATUS_E_INVAL;
++		goto release_vdev;
++	}
++
++	/* A vdev reference alone does not protect the self-peer from detach. */
++	wlan_vdev_obj_lock(vdev);
++	peer = wlan_vdev_get_selfpeer(vdev);
++	status = peer ? wlan_objmgr_peer_try_get_ref(peer, WLAN_LEGACY_WMA_ID) :
++			QDF_STATUS_E_INVAL;
++	wlan_vdev_obj_unlock(vdev);
++	if (QDF_IS_STATUS_ERROR(status))
++		goto release_vdev;
++
++	param.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
++	if (!param.qdf_ctx) {
++		status = QDF_STATUS_E_INVAL;
++		goto release_peer;
++	}
++
++	nbuf = qdf_nbuf_alloc(NULL, frame_len, 0, 0, false);
++	if (!nbuf) {
++		status = QDF_STATUS_E_NOMEM;
++		goto release_peer;
++	}
++	param.pdata = qdf_nbuf_put_tail(nbuf, frame_len);
++	if (!param.pdata) {
++		status = QDF_STATUS_E_NOMEM;
++		goto free_nbuf;
++	}
++	qdf_mem_copy(param.pdata, frame, frame_len);
++	param.tx_frame = nbuf;
++	param.frm_len = frame_len;
++	param.vdev_id = tx_vdev_id;
++	param.tx_params_valid = true;
++	/* chanfreq=0 follows the channel selected by monitor set-channel. */
++
++	/*
++	 * Allocate a real descriptor and a completion-held peer ref. WMI maps
++	 * the nbuf; completion unmaps it and NULL callbacks free it. On failure
++	 * WMI has undone any mapping and mgmt-txrx has returned its descriptor,
++	 * but the caller owns the nbuf. Driver shutdown drains pending TX.
++	 */
++	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, NULL, nbuf, NULL, NULL,
++					      WLAN_UMAC_COMP_MGMT_TXRX, &param);
++	if (QDF_IS_STATUS_SUCCESS(status))
++		goto release_peer;
++
++free_nbuf:
++	qdf_nbuf_free(nbuf);
++release_peer:
++	wlan_objmgr_peer_release_ref(peer, WLAN_LEGACY_WMA_ID);
++release_vdev:
++	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_WMA_ID);
++	return status;
++}
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
+index fa345f5..84a662d 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
+@@ -4559,6 +4559,15 @@ wma_mlme_vdev_notify_down_complete(struct vdev_mlme_obj *vdev_mlme,
+ 		goto end;
+ 	}
+ 
++	/* Monitor teardown may deliver a stale response after vdev deletion. */
++	if (!resp || resp->vdev_id >= wma->max_bssid ||
++	    resp->vdev_id >= WLAN_MAX_VDEVS ||
++	    !wma->interfaces[resp->vdev_id].vdev) {
++		WMA_LOGE("%s: invalid delete-BSS response", __func__);
++		status = QDF_STATUS_E_INVAL;
++		goto end;
++	}
++
+ 	status = mlme_get_vdev_stop_type(wma->interfaces[resp->vdev_id].vdev,
+ 					 &vdev_stop_type);
+ 	if (QDF_IS_STATUS_ERROR(status)) {

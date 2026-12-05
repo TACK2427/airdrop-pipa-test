@@ -74,3 +74,28 @@ pipa tree (`git apply --check` and GNU `patch --dry-run`):
    runtime behaviour).
 3. Runtime questions (Gate 0-style probes, flashing) remain blocked on the
    device owner's separate decision about bootloader unlock / root.
+
+## Adapted patch — done 2026-12-05 (desk work, no device touched)
+
+`patches/0001-nabu-crosspair-wifi-pipa.patch` (690 lines, 9 files,
+522 insertions, 3 deletions) is the pipa adaptation of 0001. Original 0001
+is kept unchanged for provenance.
+
+- Fix 1 — `hdd_init_station_mode` wext hunk: context refreshed for pipa's
+  3-argument `sme_set_vdev_ies_per_band(mac_handle, vdev_id, device_mode)`.
+  The guarded `hdd_register_wext()` change itself is identical.
+- Fix 2 — `hdd_start_all_adapters` SSR hunk: adapted to pipa's ref-counted
+  `hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+  dbgid)` iterator (`dbgid = NET_DEV_HOLD_START_ALL_ADAPTERS`, in scope).
+  The inserted injection-STA block now calls
+  `hdd_adapter_dev_put_debug(adapter, dbgid)` before its `continue`, or
+  the debug ref would leak on every SSR restart.
+- Verified: `git apply --check` (strict, no fuzz) passes on a fresh copy
+  of the pristine pipa qcacld 5.2.022.9 tree, and the patch applies fully
+  (5 modified files + 4 new `*_frame_inject.*` files). Identifiers used by
+  the new code (`hdd_get_conparam()`, `cds_get_conparam()`,
+  `NET_DEV_HOLD_START_ALL_ADAPTERS`, `hdd_adapter_dev_put_debug`) were
+  confirmed present in the pipa tree. Work record: local commits in
+  `~/workspace/pipa-apply-test/` (pristine `0020d8a`, applied `e95b94a`).
+- Still open: compile test (step 2 above). No runtime/device step is
+  implied by this patch.
